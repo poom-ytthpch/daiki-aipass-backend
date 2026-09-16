@@ -1364,6 +1364,32 @@ func probe(ctx context.Context, c *http.Client, name, u string) map[string]any {
 	}
 	return map[string]any{"name": name, "status": s, "latencyMs": time.Since(start).Milliseconds()}
 }
+
+type probeTarget struct {
+	Name string
+	URL  string
+}
+
+func probeAll(ctx context.Context, c *http.Client, timeout time.Duration, targets []probeTarget) []map[string]any {
+	results := make([]map[string]any, len(targets))
+	type result struct {
+		index int
+		value map[string]any
+	}
+	ch := make(chan result, len(targets))
+	for i, target := range targets {
+		go func(index int, target probeTarget) {
+			probeCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			ch <- result{index: index, value: probe(probeCtx, c, target.Name, target.URL)}
+		}(i, target)
+	}
+	for range targets {
+		r := <-ch
+		results[r.index] = r.value
+	}
+	return results
+}
 func (a *app) adminQueues(w http.ResponseWriter, r *http.Request) {
 	if a.queue == nil {
 		writeJSON(w, 503, map[string]string{"error": "queue unavailable"})
@@ -1378,7 +1404,11 @@ func (a *app) adminQueues(w http.ResponseWriter, r *http.Request) {
 }
 func (a *app) adminSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	services := []map[string]any{probe(ctx, a.http, "Keycloak", strings.TrimRight(a.cfg.KeycloakBase, "/")+"/realms/"+a.cfg.KeycloakRealm+"/.well-known/openid-configuration"), probe(ctx, a.http, "LiteLLM", strings.TrimRight(a.cfg.LiteLLMBase, "/")+"/health/liveliness"), probe(ctx, a.http, "Local LLM", strings.TrimRight(a.cfg.LocalLLMBase, "/")+"/models")}
+	services := probeAll(ctx, a.http, 2*time.Second, []probeTarget{
+		{Name: "Keycloak", URL: strings.TrimRight(a.cfg.KeycloakBase, "/") + "/realms/" + a.cfg.KeycloakRealm + "/.well-known/openid-configuration"},
+		{Name: "LiteLLM", URL: strings.TrimRight(a.cfg.LiteLLMBase, "/") + "/health/liveliness"},
+		{Name: "Local LLM", URL: strings.TrimRight(a.cfg.LocalLLMBase, "/") + "/models"},
+	})
 	stats, err := a.store.AdminStats(ctx)
 	if err != nil {
 		writeJSON(w, 503, map[string]string{"error": "admin summary unavailable"})

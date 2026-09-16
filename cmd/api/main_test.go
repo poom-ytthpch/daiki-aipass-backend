@@ -15,6 +15,36 @@ import (
 	"github.com/poom-ytthpch/daiki-ai-passport-backend/internal/store"
 )
 
+func TestProbeAllRunsConcurrentlyAndBoundsSlowOptionalService(t *testing.T) {
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fast.Close()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	start := time.Now()
+	results := probeAll(context.Background(), http.DefaultClient, 30*time.Millisecond, []probeTarget{
+		{Name: "fast-a", URL: fast.URL},
+		{Name: "slow-optional", URL: slow.URL},
+		{Name: "fast-b", URL: fast.URL},
+	})
+	elapsed := time.Since(start)
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("parallel probes should be bounded by the per-probe timeout, took %v", elapsed)
+	}
+	if len(results) != 3 || results[0]["name"] != "fast-a" || results[2]["name"] != "fast-b" {
+		t.Fatalf("unexpected probe ordering/results %#v", results)
+	}
+	if results[0]["status"] != "ready" || results[2]["status"] != "ready" {
+		t.Fatalf("fast services should be ready: %#v", results)
+	}
+	if results[1]["status"] != "down" {
+		t.Fatalf("slow optional service should time out independently: %#v", results[1])
+	}
+}
 func TestRolesAndAdmin(t *testing.T) {
 	var c claims
 	c.RealmAccess.Roles = []string{"ai-user"}
