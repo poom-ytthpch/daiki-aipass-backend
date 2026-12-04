@@ -1137,6 +1137,7 @@ func (a *app) doModelRequestWithRecovery(ctx context.Context, body []byte, model
 	meta.RequestedReasoningEffort = requestedReasoning
 	maxRetries := m.MaxRetries
 	compatibilityRetried := false
+	unsupportedOptionsModel := ""
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
@@ -1153,7 +1154,18 @@ func (a *app) doModelRequestWithRecovery(ctx context.Context, body []byte, model
 	for attempt := 0; ; attempt++ {
 		meta.Attempts++
 		var reasoningErr error
-		body, meta.EffectiveReasoningEffort, meta.NativeReasoning, reasoningErr = applyReasoningForModel(body, currentModel, requestedReasoning)
+		effort := requestedReasoning
+		if currentModel == unsupportedOptionsModel {
+			effort = ""
+		}
+		body, meta.EffectiveReasoningEffort, meta.NativeReasoning, reasoningErr = applyReasoningForModel(body, currentModel, effort)
+		if reasoningErr == nil && currentModel == unsupportedOptionsModel {
+			var fields map[string]json.RawMessage
+			if reasoningErr = json.Unmarshal(body, &fields); reasoningErr == nil {
+				delete(fields, "model_options")
+				body, reasoningErr = json.Marshal(fields)
+			}
+		}
 		meta.ReasoningModel = currentModel
 		if reasoningErr != nil {
 			return nil, body, currentModel, meta, reasoningErr
@@ -1240,6 +1252,13 @@ func (a *app) doModelRequestWithRecovery(ctx context.Context, body []byte, model
 		if statusForRecovery == http.StatusBadRequest {
 			errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 			_ = resp.Body.Close()
+			if unsupportedOptionsModel == "" && meta.NativeReasoning && strings.Contains(strings.ToLower(string(errBody)), "property 'model_options' is unsupported") {
+				// Retry once without provider-native reasoning; preserve the prompt, tools and quota path.
+				unsupportedOptionsModel = currentModel
+				meta.ProviderCompatibilityRetry = true
+				meta.FailureKind = "provider_model_options"
+				continue
+			}
 			if profileRequiresProviderTools(profile) && providerToolCompatibilityFailure(errBody) {
 				// Tool-capable Hermes profiles must remain tool-capable. If a pool
 				// candidate cannot accept custom tools (or emits an invalid tool name),
